@@ -249,27 +249,18 @@
     <!-- PROPELLER -->
     <section class="card">
         <h2>PROPELLER SETUP TOOL</h2>
-		<h3>(Attention! It's a dangerous setting)</h3>
-        <p>Select propeller: setting <b>RPM max</b> and <b>rotation</b> in the VESC</p>
-        <div id="propOptions">
-          <div style="margin:6px 0"><label><input type="radio" name="propSel" value="tecnofly"> Propeller TecnoFly</label>
-            <span id="propTecnoflyInfo" style="color:#9ca3af;font-size:0.85rem"></span></div>
-          <div style="margin:6px 0"><label><input type="radio" name="propSel" value="foildrive"> Propeller Foil Drive</label>
-            <span id="propFoilDriveInfo" style="color:#9ca3af;font-size:0.85rem"></span></div>
-          <div style="margin:6px 0"><label><input type="radio" name="propSel" value="custom"> Custom propeller</label></div>
-        </div>
-        <div id="propCustom" style="display:none;margin:8px 0 0 22px">
-          <div style="margin:4px 0"><label style="display:inline-block;width:120px">RPM</label>
-            <input type="number" id="propRpm" min="2500" max="5500" step="100" value="4300" style="width:90px;background:#333;color:#0f0;border:1px solid #555;padding:3px;border-radius:3px;text-align:right"></div>
-          <div style="margin:4px 0"><label style="display:inline-block;width:120px">Rotation</label>
-            <select id="propDir" style="background:#333;color:#0f0;border:1px solid #555;padding:3px;border-radius:3px">
-              <option value="cw">CW - clockwise</option>
-              <option value="ccw">CCW - counter-clockwise</option>
-            </select>
-            <span id="propDirInfo" style="color:#9ca3af;font-size:0.85rem;margin-left:8px"></span></div>
+        <p>Max RPM and rotation direction, written directly to the VESC.</p>
+        <div style="margin:10px 0 0 0">
+          <div style="margin:6px 0"><label style="display:inline-block;width:120px">Max RPM</label>
+            <input type="range" id="propRpmRange" min="2500" max="4500" step="100" value="4300" style="width:220px;vertical-align:middle">
+            <span id="propRpmVal" style="color:#0f0;font-weight:bold;margin-left:8px">4300</span>
+            <span style="color:#9ca3af;font-size:0.85rem">rpm (<span id="propErpmVal">30100</span> erpm)</span></div>
+          <div style="margin:14px 0"><label style="display:inline-block;width:120px">Invert rotation</label>
+            <input type="checkbox" id="propInvert" style="width:20px;height:20px;vertical-align:middle">
+            <span id="propInvInfo" style="color:#9ca3af;font-size:0.85rem;margin-left:10px"></span></div>
         </div>
         <br>
-        <button class="button" id="propApplyBtn">Apply propeller</button>
+        <button class="button" id="propApplyBtn">Apply to VESC</button>
         <p id="propMsg" style="margin-top:8px"></p>
         <p class="setting-note">Writing requires VESC firmware 6.06; the VESC reboots when applied.</p>
     </section>
@@ -604,63 +595,60 @@
         });
     });
     // ===== PROPELLER =====
-    // Preset: max ERPM + rotation direction (0 = CW/clockwise, 1 = CCW/counter-clockwise)
-    var MOTOR_POLE_PAIRS = 7;   // ERPM = mechanical RPM x pole pairs (4300 rpm x 7 = 30100 erpm)
-    var PROPELLER_PRESETS = {
-      tecnofly:  { rpm: 4300, invert: 0, label: 'Propeller TecnoFly' },   // 4300 rpm, CW (clockwise)
-      foildrive: { rpm: 4300, invert: 1, label: 'Propeller Foil Drive' } // 4300 rpm, CCW (counter-clockwise)
-    };
+    // Nessun preset: RPM 2500..4500 + flag "invertita" (= m_invert_direction del VESC).
+    var MOTOR_POLE_PAIRS = 7;   // ERPM = RPM meccanici x coppie polari (4300 rpm x 7 = 30100 erpm)
     (function () {
-      function fmtInfo(p) { return p.rpm ? ('(' + p.rpm + ' rpm = ' + (p.rpm * MOTOR_POLE_PAIRS) + ' erpm, ' + (p.invert ? 'CCW' : 'CW') + ')') : '(values not configured)'; }
-      var elT = document.getElementById('propTecnoflyInfo');  if (elT) elT.textContent = fmtInfo(PROPELLER_PRESETS.tecnofly);
-      var elF = document.getElementById('propFoilDriveInfo'); if (elF) elF.textContent = fmtInfo(PROPELLER_PRESETS.foildrive);
-      var customBox = document.getElementById('propCustom');
-      var radios = document.querySelectorAll('input[name=propSel]');
-      for (var i = 0; i < radios.length; i++) {
-        radios[i].addEventListener('change', function () {
-          customBox.style.display = (this.value === 'custom' && this.checked) ? 'block' : 'none';
-        });
+      var range = document.getElementById('propRpmRange');
+      if (!range) return;
+      var valEl  = document.getElementById('propRpmVal');
+      var erpmEl = document.getElementById('propErpmVal');
+      var invEl  = document.getElementById('propInvert');
+      var infoEl = document.getElementById('propInvInfo');
+      var msg    = document.getElementById('propMsg');
+      function paint() {
+        var rpm = parseInt(range.value, 10) || 0;
+        if (valEl)  valEl.textContent  = rpm;
+        if (erpmEl) erpmEl.textContent = rpm * MOTOR_POLE_PAIRS;
+        if (infoEl) infoEl.textContent = (invEl && invEl.checked) ? 'invertita' : 'normale';
       }
-      var dirSel = document.getElementById('propDir');
-      function updateDirInfo() {
-        var el = document.getElementById('propDirInfo');
-        if (el && dirSel) el.textContent = (dirSel.value === 'cw') ? 'motor spins clockwise (forward)' : 'motor spins counter-clockwise (reverse)';
-      }
-      if (dirSel) { dirSel.addEventListener('change', updateDirInfo); updateDirInfo(); }
+      range.addEventListener('input', paint);
+      if (invEl) invEl.addEventListener('change', paint);
+      paint();
+      // Prefill con i valori reali letti dal VESC
+      fetch('/vescParam').then(function (r) { return r.text(); }).then(function (t) {
+        var m = t.match(/^l_max_erpm:([0-9.]+)/m);
+        if (m) {
+          var rpm = Math.round((parseFloat(m[1]) / MOTOR_POLE_PAIRS) / 100) * 100;
+          if (rpm < 2500) rpm = 2500;
+          if (rpm > 4500) rpm = 4500;
+          range.value = rpm;
+        }
+        var mi = t.match(/^m_invert_direction:([0-9.]+)/m);
+        if (mi && invEl) invEl.checked = (parseFloat(mi[1]) !== 0);
+        paint();
+      }).catch(function () {});
       var btn = document.getElementById('propApplyBtn');
       if (!btn) return;
       btn.onclick = function () {
-        var msg = document.getElementById('propMsg');
-        var sel = document.querySelector('input[name=propSel]:checked');
-        if (!sel) { msg.textContent = 'Select a propeller.'; return; }
-        var rpm, invert;
-        if (sel.value === 'custom') {
-          rpm = parseFloat(document.getElementById('propRpm').value);
-          invert = (document.getElementById('propDir').value === 'cw') ? 0 : 1;
-          if (!isFinite(rpm) || rpm < 2500 || rpm > 5500) { msg.textContent = 'Custom: RPM must be between 2500 and 5500.'; return; }
-        } else {
-          var p = PROPELLER_PRESETS[sel.value];
-          if (!p || !p.rpm) { msg.textContent = 'Preset not configured: values missing.'; return; }
-          rpm = p.rpm; invert = p.invert;
-        }
-        var erpm = Math.round(rpm * MOTOR_POLE_PAIRS);
+        var rpm = parseInt(range.value, 10) || 0;
+        if (rpm < 2500 || rpm > 4500) { msg.textContent = 'RPM must be between 2500 and 4500.'; return; }
+        var invert = (invEl && invEl.checked) ? 1 : 0;
+        var erpm = rpm * MOTOR_POLE_PAIRS;
         var verEl = document.getElementById('vescFwVersion');
-        var ver = verEl ? (verEl.textContent || '').trim() : '';
+        var ver = verEl ? (verEl.textContent || '').trim() : '6.06';
         if (ver !== '6.06') { msg.textContent = 'BLOCKED: VESC firmware ' + ver + ' - 6.06 required.'; return; }
-        if (invert !== 0) {
-          if (!confirm('WARNING: reversing the rotation direction.\nMake sure the propeller is free and nobody is nearby.\nProceed?')) return;
-        }
         msg.textContent = 'Applying...';
-        fetch('/vescParams?l_max_erpm=' + encodeURIComponent(erpm) + '&m_invert_direction=' + invert)
+        fetch('/vescParams?l_max_erpm=' + erpm + '&m_invert_direction=' + invert)
           .then(function (r) { return r.text(); })
           .then(function (t) {
             msg.textContent = (t.indexOf('OK') >= 0)
-              ? ('OK: propeller applied (' + rpm + ' rpm = ' + erpm + ' erpm, ' + (invert ? 'CCW' : 'CW') + ')')
+              ? ('OK: ' + rpm + ' rpm (' + erpm + ' erpm), invert=' + invert)
               : t;
           })
           .catch(function () { msg.textContent = 'Communication error with the board.'; });
       };
     })();
-    </script>
+
+</script>
 </body>
 </html>
