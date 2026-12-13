@@ -67,7 +67,7 @@ void downloadFile() {
       "/index.html", "/setup.html", "/test.html", "/ride.html", "/rides.html",
       "/assist.css", "/favicon.ico", "/bootstrap.min.js", "/rideAnalysis.js",
       "/jquery.js", "/expert.html", "/dataviewer.html", "/tecnofly_logo.gif", 
-      "/uplot.iife.min.js", "/uplot.min.css", "/fiber.jpg"
+      "/uplot.iife.min.js", "/uplot.min.css", "/fiber.jpg", "/melody.lbm"
     };
 
     HTTPClient http;

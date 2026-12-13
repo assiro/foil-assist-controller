@@ -118,6 +118,9 @@ int dumpAndSaveVescConfig() {
 
 // ── Legge versione firmware VESC (COMM_GET_FW_VERSION) ──
 // Restituisce una stringa "major.minor" (es. "6.06") oppure "0.00" se fallisce.
+String vescHwName = "";   // nome/modello hardware riportato dal VESC (hw:)
+String getVescHwName() { return vescHwName; }
+
 String getVescFirmwareVersion() {
   VescUartGuard uartGuard;
   if (!uartGuard.ownsLock()) return "0.00";
@@ -140,11 +143,11 @@ String getVescFirmwareVersion() {
   Serial2.write(packet, sizeof(packet));
 
   // Ricevi risposta (max 1 secondo)
-  uint8_t rx[32];
+  uint8_t rx[96];   // la risposta contiene anche il nome hardware
   int rxLen = 0;
   unsigned long timeout = millis() + 1000;
   while (millis() < timeout) {
-    while (Serial2.available() && rxLen < 32) {
+    while (Serial2.available() && rxLen < (int)sizeof(rx)) {
       rx[rxLen++] = Serial2.read();
     }
     if (rxLen >= 5 && rx[rxLen - 1] == 0x03) break;
@@ -174,9 +177,24 @@ String getVescFirmwareVersion() {
     return "0.00";
   }
 
+  // Nome hardware: segue major/minor e finisce dove iniziano i 2 byte di CRC
+  int nameStart = (rx[0] == 0x02) ? 5 : 6;
+  int nameEnd = rxLen - 4;   // -2 CRC -1 end byte -1 sicurezza
+  vescHwName = "";
+  for (int i = nameStart; i < nameEnd; i++) {
+    char c = (char)rx[i];
+    if (c >= 32 && c < 127) vescHwName += c;
+  }
+
   char buf[16];
   snprintf(buf, sizeof(buf), "%d.%02d", major, minor);
-  DBG("FW VERSION: %s (major=%d, minor=%d)\n", buf, major, minor);
+
+  // La stringa hardware puo' trascinarsi dietro la versione e il seriale:
+  // si taglia alla prima occorrenza della versione, poi si trimmano gli spazi.
+  int vpos = vescHwName.indexOf(buf);
+  if (vpos > 0) vescHwName = vescHwName.substring(0, vpos);
+  vescHwName.trim();
+  DBG("FW VERSION: %s (major=%d, minor=%d) hw=%s\n", buf, major, minor, vescHwName.c_str());
   DBGLN(F("=== FW VERSION END ==="));
   return String(buf);
 }

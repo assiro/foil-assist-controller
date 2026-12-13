@@ -24,6 +24,7 @@
 #define MCCONF_OFS_L_MAX_DUTY         100
 #define MCCONF_OFS_L_WATT_MAX         73    // FIXED: era 104 (dump 0x4D-4=73, vedi hex-diff 28/06/2026)
 #define MCCONF_OFS_M_INVERT_DIR       416
+#define MCCONF_OFS_FOC_PHASE_FILTER   303    // uint8 0/1, hex-diff 05/12/2026 (A=1 B=0, unico byte)
 
 // Buffer globale — 600 byte per config (483) + pacchetto (490)
 #define MCCONF_DATA_LEN 483   // mc_configuration reale dal VESC
@@ -350,6 +351,7 @@ bool setVescParamsFromQuery(const String &qs, TickType_t lockTimeout) {
       else if (name == "l_max_duty")           { floatToBigEndian(fval, &mcconfBuf[MCCONF_OFS_L_MAX_DUTY]); }
       else if (name == "l_watt_max")           { floatToBigEndian(fval, &mcconfBuf[MCCONF_OFS_L_WATT_MAX]); }
       else if (name == "m_invert_direction")   { mcconfBuf[MCCONF_OFS_M_INVERT_DIR] = (fval > 0) ? 1 : 0; }
+      else if (name == "phase_filter")         { mcconfBuf[MCCONF_OFS_FOC_PHASE_FILTER] = (fval > 0) ? 1 : 0; }
     }
     start = amp + 1;
   }
@@ -420,7 +422,13 @@ int verifyVescAgainstFile(int *bytesRead) {
   int n = (fileLen < vescLen) ? fileLen : vescLen;
   if (n > MCCONF_DATA_LEN) n = MCCONF_DATA_LEN;
   int diff = 0;
-  for (int i = 0; i < n; i++) if (fileBuf[i] != vescCfg[i]) diff++;
+  vescDiffOffsets = "";
+  for (int i = 0; i < n; i++) {
+    if (fileBuf[i] != vescCfg[i]) {
+      diff++;
+      if (diff <= 24) { vescDiffOffsets += String(i); vescDiffOffsets += " "; }
+    }
+  }
   if (bytesRead) *bytesRead = n;
   return diff;
 }
@@ -491,6 +499,7 @@ String readVescParamsAsText() {
   PUSH("l_max_duty",          MCCONF_OFS_L_MAX_DUTY,       "%.1f");
   PUSH("l_watt_max",          MCCONF_OFS_L_WATT_MAX,       "%.0f");
   PUSHB("m_invert_direction", MCCONF_OFS_M_INVERT_DIR);
+  PUSHB("phase_filter",       MCCONF_OFS_FOC_PHASE_FILTER);
 
   return out;
 }

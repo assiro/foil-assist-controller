@@ -11,7 +11,7 @@ static const char* const VESC_FAULTS[] = {
     "OverVolt",    // 1
     "UnderVolt",   // 2
     "DRV",         // 3
-    "OverCurr",    // 4
+    "AbsOverCurr", // 4
     "TempFET",     // 5
     "TempMotor",   // 6
     NULL,           // 7  Gate Driver Over Voltage (raro)
@@ -142,6 +142,18 @@ void getVescData(){  // get vesc data every second and store to flash
                                           snprintf(faultMsg, sizeof(faultMsg), "VESC FAULT CODE: %u", faultCode);
                                     }
                                     logEvent(faultMsg);
+
+                                    // Fix 21/11/2026: oltre al codice, il contesto. Il
+                                    // fault viene letto al campione successivo, quando la
+                                    // corrente e' gia' rientrata: per questo si registrano
+                                    // anche i picchi di sessione, unica traccia del picco.
+                                    int pNow = (current > 0.0f) ? (int)roundf(voltage * current) : 0;
+                                    char faultCtx[128];
+                                    snprintf(faultCtx, sizeof(faultCtx),
+                                             "FAULT %u | now I=%.1fA P=%dW V=%.1f T=%.1f rpm=%d | peak I=%.1fA P=%dW",
+                                             faultCode, current, pNow, voltage, tempMosfet, (int)lroundf(rpm),
+                                             maxCurrent, maxPower);
+                                    logEvent(faultCtx);
                               }
                               lastLoggedVescFault = faultCode;
                         } else {
@@ -193,13 +205,13 @@ void getVescData(){  // get vesc data every second and store to flash
                                     if (millis() - lowSince > 8000UL) {
                                           int socV = socFromVoltage(vLow);
                                           if (socV < socLatch) {
-                                                if (socLatch - socV >= 2) {
+                                                if (socLatch - socV >= 10) {
                                                       char socMsg[64];
-                                                      snprintf(socMsg, sizeof(socMsg), "SOC tensione %d%% (era %d%%)", socV, socLatch);
+                                                      snprintf(socMsg, sizeof(socMsg), " SOC %d%% (from %d%%)", socV, socLatch);
                                                       logEvent(socMsg);
-                                                }
+                                                }                                   
                                                 socLatch = socV;
-                                          }
+                                          }       
                                     }
                               } else {
                                     lowSince = 0;
@@ -228,9 +240,7 @@ void getVescData(){  // get vesc data every second and store to flash
                         data.powerAverage = powerAverage;
                         data.powerIndex = powerIndex;
                         data.record = record; 
-                        if(recordEnable){
-                              appendToFileBin(dataFileName);
-                        }
+                        if(recordEnable){appendToFileBin(dataFileName);}
             }else if (vescSampleAvailable){
 //                        Serial.println("No VESC data");          
                         // Azzera TUTTE le variabili globali (non solo data.xxx)
@@ -273,6 +283,10 @@ void getVescData(){  // get vesc data every second and store to flash
                   data.lowBattFlag = lowBattFlag;
             // Config motore attiva, per allineare il menu del controller
             data.motorCfg = motorCfgActive ? MOTORCFG_FOC : MOTORCFG_BLDC;
+            // Elica: rpm e inversione reali nel VESC, per allineare il menu del controller
+            data.propRpm = rxPropRpm;
+            data.propInv = rxPropInvert ? 1 : 0;
+            data.ppmType = (uint8_t)(ppmTypeCurrent() < 0 ? 0 : ppmTypeCurrent());
             }
             esp_now_send(broadcastAddress, (uint8_t *) &data, sizeof(data)); 
             data.rideNumber = 0;

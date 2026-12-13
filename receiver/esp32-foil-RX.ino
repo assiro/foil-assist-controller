@@ -66,9 +66,8 @@ const char ssidName[] = "TecnoFly ";
 char ssid[20];
 
 const char* password = "";
-String VERSION = "3.57";   // 19/11/2026: monitor heap (3 stati) + log motivo riavvio
-// Marcatore di build: la pagina web lo mostra, cosi' si vede subito se il
-// firmware caricato e' quello nuovo o se e' rimasto quello di prima.
+String VERSION = "3.60"; 
+
 const char* RX_BUILD = __DATE__ " " __TIME__;
 const char* PARAM_INPUT_1 = "number";
 const int GRAVITY1 = 33; // gravity sensor 1 for auto lock
@@ -228,6 +227,9 @@ struct vescValues {
         int score;             // rider score (fix 20/08/2026) — mostrato sulla VIEW 1 del controller
         bool lowBattFlag;     // allarme batteria calcolato dalla RX (fix 13/10/2026)
         uint8_t motorCfg;     // config motore attiva (MOTORCFG_BLDC / MOTORCFG_FOC): sync menu TX
+        uint16_t propRpm;     // rpm elica reali nel VESC (sync menu elica TX)
+        uint8_t propInv;      // 1 = rotazione invertita (m_invert_direction)
+        uint8_t ppmType;      // PPM control type del VESC (2=current NR, 5=duty NR)
 //        float watthour;
 };
 struct vescValues data;
@@ -274,7 +276,7 @@ int maxPower;
 uint16_t rxTrustWatts = 0;        // ultimi watt ricevuti dal TX (1500-2200)
 #define MOTOR_POLE_PAIRS 7     // coppie polari motore: ERPM = rpm meccanici x 7 (4300 rpm -> 30100 erpm)
 uint16_t rxPropRpm = 0;               // rpm MECCANICI elica ricevuti dal TX
-bool     rxPropCw  = true;            // senso richiesto (true = CW/orario)
+bool     rxPropInvert  = false;           // true = rotazione invertita (m_invert_direction 1)
 volatile bool pendingProp = false;  // true = da applicare al VESC nel loop()
 volatile bool pendingPower = false;
 bool vescCfgFromTx = false;   // allow controller to change VESC config (EEPROM 61, default OFF)
@@ -283,6 +285,10 @@ bool vescCfgFromTx = false;   // allow controller to change VESC config (EEPROM 
 // controller vecchio (byte a 0) non puo' far scattare un cambio per caso.
 volatile uint8_t rxMotorCfgReq = 0;
 volatile bool    pendingMotorCfg = false;
+String ppmLastErr = "";   // globale: usata da api.ino (dichiarata qui per il TU unico)
+String vescDiffOffsets = "";   // idem: usata da api.ino
+volatile uint8_t pendingPpmReq = 0;   // 2/5 = da applicare al VESC
+volatile bool motorReqBlocked = false;  // richiesta motore scartata per blocco
 volatile uint32_t motorCfgBlockUntil = 0;   // dopo un tentativo fallito, niente retry per 15s
 // Ultimi valori ricevuti dal controller. Servono a distinguere un comando
 // NUOVO dal valore che il TX ripete in ogni pacchetto (edge detection):
@@ -290,7 +296,7 @@ volatile uint32_t motorCfgBlockUntil = 0;   // dopo un tentativo fallito, niente
 // pacchetto successivo del controller (conflitto segnalato 12/11/2026).
 uint16_t lastTxTrust    = 0;
 uint16_t lastTxPropRpm  = 0;
-uint8_t  lastTxPropCw   = 0xFF;
+uint8_t  lastTxPropInvert   = 0xFF;
 uint8_t  lastTxMotorCfg = 0xFF;
 #define MOTORCFG_BLDC 0xA0
 #define MOTORCFG_FOC  0xA1
@@ -322,7 +328,7 @@ struct VescConfigRequest {
     uint8_t flags;
     uint16_t watts;
     uint16_t propRpm;
-    bool propCw;
+    bool propInv;
     uint8_t motor;     // 0 = mcconf.bin, 1 = focconf.bin
     uint8_t motorOk;   // esito del cambio config (solo per il log)
 };
@@ -334,7 +340,7 @@ QueueHandle_t vescConfigQueue = nullptr;
 QueueHandle_t vescConfigResultQueue = nullptr;
 
 // Pacchetto ESP-NOW dal TX: deve matchare TxPkt del trasmettitore
-struct RxPkt { int throttle; uint16_t trustWatts; uint16_t propRpm; uint8_t propCw; uint8_t heartRate; uint8_t hrValid; uint8_t motorCfg; };
+struct RxPkt { int throttle; uint16_t trustWatts; uint16_t propRpm; uint8_t propInv; uint8_t heartRate; uint8_t hrValid; uint8_t motorCfg; uint8_t ppmReq; };
 float voltageOffset;
 uint8_t rxHeartRate = 0;   // bpm dal controller (BLE fascia)
 bool    rxHrValid   = false;
@@ -370,6 +376,7 @@ uint32_t lastTimeReceived = 0;
 uint32_t EspLastTimeReceived = 0;
 uint32_t delays = 0;
 uint32_t EspDelays = 0;
+uint32_t lastMelodyAlert = 0;   // ultimo avviso sonoro di tavola accesa
 int rowCounter = 0;
 int totalTime = 0;
 char fileNameChar[12]; // spazio per un int decimale e terminatore NUL
@@ -470,17 +477,21 @@ void onReceiveData(const esp_now_recv_info_t *info, const uint8_t *data, int len
             }
         }
         // ELICA: stesso principio.
+        // PPM control type richiesto dal controller (2/5). Applicato nel loop.
+        if (pkt.ppmReq == 2 || pkt.ppmReq == 5) {
+            if (pkt.ppmReq != (uint8_t)ppmTypeCurrent()) pendingPpmReq = pkt.ppmReq;
+        }
         if (vescCfgFromTx && !legacyTx && pkt.propRpm >= 2500 && pkt.propRpm <= 5500) {
-            uint8_t cw = (pkt.propCw != 0) ? 1 : 0;
-            if (lastTxPropCw == 0xFF) {
+            uint8_t cw = (pkt.propInv != 0) ? 1 : 0;
+            if (lastTxPropInvert == 0xFF) {
                 lastTxPropRpm = pkt.propRpm;           // allineamento, nessuna azione
-                lastTxPropCw  = cw;
-            } else if (pkt.propRpm != lastTxPropRpm || cw != lastTxPropCw) {
+                lastTxPropInvert  = cw;
+            } else if (pkt.propRpm != lastTxPropRpm || cw != lastTxPropInvert) {
                 lastTxPropRpm = pkt.propRpm;
-                lastTxPropCw  = cw;
-                if (pkt.propRpm != rxPropRpm || (cw != 0) != rxPropCw) {
+                lastTxPropInvert  = cw;
+                if (pkt.propRpm != rxPropRpm || (cw != 0) != rxPropInvert) {
                     rxPropRpm = pkt.propRpm;
-                    rxPropCw  = (cw != 0);
+                    rxPropInvert  = (cw != 0);
                     pendingProp = true;
                 }
             }
@@ -494,6 +505,9 @@ void onReceiveData(const esp_now_recv_info_t *info, const uint8_t *data, int len
             } else if (pkt.motorCfg != lastTxMotorCfg) {
                 lastTxMotorCfg = pkt.motorCfg;
                 uint8_t want = (pkt.motorCfg == MOTORCFG_FOC) ? 1 : 0;
+                if (want != motorCfgActive && !pendingMotorCfg && millis() <= motorCfgBlockUntil) {
+                    motorReqBlocked = true;   // loggato nel loop
+                }
                 if (want != motorCfgActive && !pendingMotorCfg && millis() > motorCfgBlockUntil) {
                     rxMotorCfgReq = want;
                     pendingMotorCfg = true;
@@ -549,6 +563,20 @@ public:
 bool setVescParamsFromQuery(const String &qs, TickType_t lockTimeout);
 void logEvent(const char* event);
 
+// Parametri motore (zFocDetect.ino): dichiarate qui perche' api.ino viene prima
+String focValuesJson();
+String focProbeJson();
+String focCalcJson(float rMilliOhm, float lMicroH, float ldlqMicroH, float fluxMilliWb);
+String focLogText();
+String focBootInfoJson();
+
+// Melodia LispBM (zMelody.ino)
+String melodyInfoJson();
+String melodyProgramJson(uint8_t runAfter);
+String melodyPlayJson(uint8_t run);
+String melodyEraseJson();
+bool melodyAlert();
+
 // Le modifiche richieste dal TX vengono applicate fuori dal loop. La coda viene
 // svuotata prima di ogni scrittura, così più variazioni ravvicinate diventano
 // un'unica configurazione con gli ultimi valori ricevuti.
@@ -571,7 +599,7 @@ void vescConfigWorker(void* parameter) {
             }
             if (newer.flags & VESC_CONFIG_PROP) {
                 request.propRpm = newer.propRpm;
-                request.propCw = newer.propCw;
+                request.propInv = newer.propInv;
                 request.flags |= VESC_CONFIG_PROP;
             }
             if (newer.flags & VESC_CONFIG_MOTOR) {
@@ -604,11 +632,11 @@ void vescConfigWorker(void* parameter) {
                 // prima: il menu e la pagina web devono mostrare la verita'.
                 if (!ok) {
                     motorCfgSet(prev);
-                    motorCfgBlockUntil = millis() + 15000;
+                    motorCfgBlockUntil = millis() + 6000;
                 }
             } else {
                 DBG("MOTORCFG: %s mancante, cambio annullato\n", motorCfgFileName(idx));
-                motorCfgBlockUntil = millis() + 15000;
+                motorCfgBlockUntil = millis() + 6000;
             }
             VescConfigRequest res = {};
             res.flags = VESC_CONFIG_MOTOR;
@@ -643,7 +671,7 @@ void vescConfigWorker(void* parameter) {
             uint32_t erpm = (uint32_t)request.propRpm * MOTOR_POLE_PAIRS;
             snprintf(query + used, sizeof(query) - used,
                      "%sl_max_erpm=%lu&m_invert_direction=%u",
-                     used ? "&" : "", (unsigned long)erpm, request.propCw ? 0 : 1);
+                     used ? "&" : "", (unsigned long)erpm, request.propInv ? 1 : 0);
         }
 
         bool ok = setVescParamsFromQuery(String(query), portMAX_DELAY);
@@ -795,8 +823,9 @@ void setup() {
             }
             if (e0 > 0.0f) {
                 rxPropRpm = (uint16_t)((e0 / (float)MOTOR_POLE_PAIRS) + 0.5f);
-                rxPropCw  = (invertDir == 0);
-                DBG("PROP init: %u rpm %s (mcconf)\n", rxPropRpm, rxPropCw ? "CW" : "CCW");
+                rxPropInvert  = (invertDir != 0);
+                DBG("PROP init: %u rpm %s (mcconf)\n", rxPropRpm, rxPropInvert ? "INV" : "NORM");
+                ppmTypeRefresh();   // PPM control type dal VESC (appconf)
             }
         }
 
@@ -841,7 +870,7 @@ void loop() {
                 char buf[64];
                 int erpm = (int)((uint32_t)configResult.propRpm * MOTOR_POLE_PAIRS);
                 snprintf(buf, sizeof(buf), "Propeller -> %urpm %s (%derpm)",
-                         configResult.propRpm, configResult.propCw ? "CW" : "CCW", erpm);
+                         configResult.propRpm, configResult.propInv ? "INV" : "NORM", erpm);
                 logEvent(buf);
             }
             if (configResult.flags & VESC_CONFIG_MOTOR) {
@@ -859,6 +888,23 @@ void loop() {
         uint32_t now = millis();
         delays = now - lastTimeReceived;     
         if (delays > timeoutMax){ esc.write(0); lastTimeReceived = now; /*logEvent("SIGNAL time out!");*/ } // stop motor for safety
+
+        // Avviso "tavola accesa": nessun segnale dal controller da oltre 5
+        // minuti e batteria sopra la soglia del pacco (32 V per 10s, 37 V
+        // per 12s). Suona la melodia salvata nel VESC, poi ogni 2 minuti.
+        // EspDelays non serve qui: viene aggiornato solo alla ricezione.
+        if (EspLastTimeReceived != 0) {
+            uint32_t noSignal = now - EspLastTimeReceived;
+            if (noSignal > 300000UL) {
+                float vMin = battIs12s ? 37.0f : 32.0f;
+                if (voltage > vMin && (now - lastMelodyAlert) > 120000UL) {
+                    lastMelodyAlert = now;
+                    if (melodyAlert()) logEvent("MELODY idle alert");
+                }
+            } else {
+                lastMelodyAlert = now;
+            }
+        }
 
         if (directCutActive) {
             esc.write(0);
@@ -903,11 +949,11 @@ void loop() {
         // ELICA: applica al VESC (rpm meccanici -> ERPM x coppie polari + senso)
         bool doProp = false;
         uint16_t requestedPropRpm = 0;
-        bool requestedPropCw = true;
+        bool requestedPropInvert = false;
         portENTER_CRITICAL(&rxStateMux);
         doProp = pendingProp;
         requestedPropRpm = rxPropRpm;
-        requestedPropCw = rxPropCw;
+        requestedPropInvert = rxPropInvert;
         pendingProp = false;
         portEXIT_CRITICAL(&rxStateMux);
         bool doMotor = false;
@@ -923,6 +969,18 @@ void loop() {
                      requestedMotor ? "FOC" : "BLDC");
             logEvent(mbuf);
         }
+        if (motorReqBlocked) {
+            motorReqBlocked = false;
+            logEvent("Motor cfg BUSY - riprova");
+        }
+        if (pendingPpmReq) {
+            uint8_t v = pendingPpmReq;
+            pendingPpmReq = 0;
+            setPpmCtrlType(v);   // always: la cache puo' essere stantia
+            // Il VESC si riavvia dopo la appconf: blocca i cambi motore per non
+            // farli collidere con il reboot (causa dei cambi persi).
+            motorCfgBlockUntil = millis() + 8000;
+        }
         if (doPower || doProp || doMotor) {
             VescConfigRequest request = {};
             if (doPower) {
@@ -932,7 +990,7 @@ void loop() {
             if (doProp) {
                 request.flags |= VESC_CONFIG_PROP;
                 request.propRpm = requestedPropRpm;
-                request.propCw = requestedPropCw;
+                request.propInv = requestedPropInvert;
             }
             if (doMotor) {
                 request.flags |= VESC_CONFIG_MOTOR;
@@ -1097,14 +1155,12 @@ void logEvent(const char* event) {
     lastEvt[sizeof(lastEvt) - 1] = '\0';
     // -----------------------------------------------------------------------
 
-    uint8_t mm = Tminutes;
-    uint8_t ss = Tseconds;
-    // Se VESC non ha ancora dato dati, calcola da millis()
-    if (mm == 0 && ss == 0 && millis() > 5000) {
-        unsigned long t = millis() / 1000;
-        mm = t / 60;
-        ss = t % 60;
-    }
+    // Fix 23/11/2026: la colonna tempo era mista (ride timer, con fallback a
+    // millis() quando il timer era a zero): per questo il log non era
+    // monotono (RIDE_START 03:01 seguito da 01:11). Ora e' sempre uptime.
+    unsigned long up = millis() / 1000;
+    unsigned int mm = (unsigned int)(up / 60);
+    unsigned int ss = (unsigned int)(up % 60);
     File f = LittleFS.open(EVENT_LOG, FILE_APPEND);
     if (f) {
         f.printf("%u,%02u:%02u,%s\n", rideNumber, mm, ss, event);

@@ -513,6 +513,15 @@ server.on("/Wmessage", HTTP_GET, [](AsyncWebServerRequest *request){
     });
 
     // Confronta il file attivo con la config realmente presente nel VESC.
+    // Elenco degli offset diversi: serve a capire SE i byte che cambiano sono
+    // campi derivati/ricalcolati dal firmware e non quelli scritti.
+    server.on("/vescDiff", HTTP_GET, [](AsyncWebServerRequest *request) {
+        int n = 0;
+        int diff = verifyVescAgainstFile(&n);
+        if (diff < 0) { request->send(500, "text/plain", String("ERR ") + diff); return; }
+        request->send(200, "text/plain", String("diff=") + diff + "/" + n + " offsets: " + vescDiffOffsets);
+    });
+
     server.on("/vescVerify", HTTP_GET, [](AsyncWebServerRequest *request) {
         int bytesRead = 0;
         int diff = verifyVescAgainstFile(&bytesRead);
@@ -531,6 +540,62 @@ server.on("/Wmessage", HTTP_GET, [](AsyncWebServerRequest *request){
                      (diff == 0) ? "true" : "false", diff, bytesRead, motorCfgPath);
         }
         request->send(200, "application/json", j);
+    });
+
+    // ===== DETECT AND CALCULATE PARAMETERS (FOC) =====
+    // Valori misurati attualmente presenti nel VESC (sola lettura).
+    server.on("/focValues", HTTP_GET, [](AsyncWebServerRequest *request) {
+        request->send(200, "application/json", focValuesJson());
+    });
+
+    // Calcolo e scrittura: R (mOhm), L (uH), ld-lq (uH, opzionale), flux (mWb).
+    // Il file selezionato fa da ponte: viene aggiornato e poi programmato nel VESC.
+    server.on("/focCalc", HTTP_GET, [](AsyncWebServerRequest *request) {
+        if (!request->hasParam("r") || !request->hasParam("l") || !request->hasParam("flux")) {
+            request->send(400, "text/plain", "r, l, flux required");
+            return;
+        }
+        float rv = request->getParam("r")->value().toFloat();
+        float lv = request->getParam("l")->value().toFloat();
+        float fv = request->getParam("flux")->value().toFloat();
+        float dl = request->hasParam("ldlq") ? request->getParam("ldlq")->value().toFloat() : 0.0f;
+        request->send(200, "application/json", focCalcJson(rv, lv, dl, fv));
+    });
+
+    // ===== MELODY SOUND (LispBM sul VESC) =====
+    server.on("/melodyInfo", HTTP_GET, [](AsyncWebServerRequest *request) {
+        request->send(200, "application/json", melodyInfoJson());
+    });
+
+    server.on("/melodyProgram", HTTP_GET, [](AsyncWebServerRequest *request) {
+        uint8_t run = request->hasParam("run") ? (uint8_t)request->getParam("run")->value().toInt() : 1;
+        request->send(200, "application/json", melodyProgramJson(run));
+    });
+
+    server.on("/melodyPlay", HTTP_GET, [](AsyncWebServerRequest *request) {
+        uint8_t run = request->hasParam("run") ? (uint8_t)request->getParam("run")->value().toInt() : 1;
+        request->send(200, "application/json", melodyPlayJson(run));
+    });
+
+    server.on("/melodyErase", HTTP_GET, [](AsyncWebServerRequest *request) {
+        request->send(200, "application/json", melodyEraseJson());
+    });
+
+    // Scatola nera: ultimo run registrato su LittleFS.
+    server.on("/focLog", HTTP_GET, [](AsyncWebServerRequest *request) {
+        request->send(200, "text/plain", focLogText());
+    });
+
+    // Motivo dell'ultimo reset.
+    server.on("/focBootInfo", HTTP_GET, [](AsyncWebServerRequest *request) {
+        request->send(200, "application/json", focBootInfoJson());
+    });
+
+    // Sonda R/L: misura resistenza e induttanza senza far girare il motore.
+    // Se questa risponde e la detection no, il firmware del VESC ignora il
+    // comando 58 (build senza la funzione di detection).
+    server.on("/focProbe", HTTP_GET, [](AsyncWebServerRequest *request) {
+        request->send(200, "application/json", focProbeJson());
     });
 
     // Stato memoria per la card di expert.html (sola lettura).
@@ -565,9 +630,63 @@ server.on("/Wmessage", HTTP_GET, [](AsyncWebServerRequest *request){
 
     // ── Legge/scrive la potenza max (slider expert.html) ──
     // ── Legge versione firmware VESC ──
+    // ===== APPCONF (PPM control type) =====
+    // Dump grezzo: serve per il confronto A/B che individua l'offset del campo.
+    server.on("/appconfDump", HTTP_GET, [](AsyncWebServerRequest *request) {
+        int n = readVescAppconf();
+        if (n <= 0) { request->send(500, "text/plain", "read failed (VESC offline?)"); return; }
+        AsyncWebServerResponse *r = request->beginResponse(200, "application/octet-stream",
+            (const uint8_t*)appconfRawPtr(), (size_t)n);
+        r->addHeader("Content-Disposition", "attachment; filename=appconf.bin");
+        request->send(r);
+    });
+
+    // Patch di un singolo byte: /appconfSet?offset=NN&value=VV
+    server.on("/appconfSet", HTTP_GET, [](AsyncWebServerRequest *request) {
+        if (!request->hasParam("offset") || !request->hasParam("value")) {
+            request->send(400, "text/plain", "offset e value obbligatori"); return;
+        }
+        int off = request->getParam("offset")->value().toInt();
+        int val = request->getParam("value")->value().toInt();
+        if (val < 0 || val > 255) { request->send(400, "text/plain", "value 0..255"); return; }
+        String err;
+        bool ok = setAppconfByte(off, (uint8_t)val, err);
+        request->send(ok ? 200 : 500, "text/plain",
+            ok ? (String("OK offset ") + off + " = " + val) : (String("FAILED: ") + err));
+    });
+
+    // Ripristina il buffer letto prima dell'ultima patch
+    server.on("/appconfRestore", HTTP_GET, [](AsyncWebServerRequest *request) {
+        String err;
+        bool ok = restoreAppconf(err);
+        request->send(ok ? 200 : 500, "text/plain", ok ? "OK restored" : (String("FAILED: ") + err));
+    });
+
+    // ===== PPM control type (appconf offset 34) =====
+    server.on("/ppmType", HTTP_GET, [](AsyncWebServerRequest *request) {
+        int t = ppmTypeReadFresh();
+        request->send(t < 0 ? 500 : 200, "text/plain", t < 0 ? String("ERR") : String(t));
+    });
+
+    server.on("/ppmTypeSet", HTTP_GET, [](AsyncWebServerRequest *request) {
+        if (!request->hasParam("type")) { request->send(400, "text/plain", "type?"); return; }
+        int t = request->getParam("type")->value().toInt();
+        bool ok = setPpmCtrlType((uint8_t)t);
+        if (ok) { request->send(200, "text/plain", "OK"); return; }
+        if (ppmLastErr.startsWith("scritto ma")) {
+            request->send(200, "text/plain", String("OK (") + ppmLastErr + ")");
+        } else {
+            request->send(500, "text/plain", String("FAILED: ") + ppmLastErr);
+        }
+    });
+
     server.on("/vescFwVersion", HTTP_GET, [](AsyncWebServerRequest *request) {
         String ver = getCachedVescFwVersion();
         request->send(200, "text/plain", ver);
+    });
+
+    server.on("/vescHwVersion", HTTP_GET, [](AsyncWebServerRequest *request) {
+        request->send(200, "text/plain", getVescHwName());
     });
 
     server.on("/vescPower", HTTP_GET, [](AsyncWebServerRequest *request) {
