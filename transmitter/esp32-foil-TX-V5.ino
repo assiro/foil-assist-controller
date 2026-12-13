@@ -48,12 +48,12 @@ Adafruit_NeoPixel wsLED(WS_LED_COUNT, WS_LED_PIN, NEO_GRB + NEO_KHZ800);
 GxEPD2_BW<GxEPD2_154_D67, GxEPD2_154_D67::HEIGHT> 
 display(GxEPD2_154_D67(/*CS=*/ 7, /*DC=*/ 1, /*RES=*/ 9, /*BUSY=*/ 10)); // GDEH0154D67 200x200, SSD1681
 
-String VERSION = "5.55";
+String VERSION = "5.57";   // 25/11/2026: elica rpm+inversione (via preset CW/CCW)
 const char* ssidService     = "tecnofly";
 const char* passwordService = "tecnofly";
 
 String upgradeServer = "http://www.eoloonline.it/firmware/";
-String upgradeFile = "foilAssistController5.bin";
+String upgradeFile = "efoilAssistController5.bin"; 
 #define EEPROM_SIZE 32
 bool espState = false;   
 bool firstConnection = false;
@@ -94,11 +94,14 @@ volatile bool trustMenuActive = false;      // fix 06/09/2026: true mentre si re
 volatile uint32_t trustMenuExitTime = 0;   // fix 06/09/2026: istante uscita menu trust (settle 5s prima di riprendere sync RX)
 
 uint16_t propRpm = 0;   // rpm MECCANICI elica (0 = non impostato) - inviati alla RX
-bool propCw = true;      // true = CW/orario, false = CCW/antiorario
+bool propInvert = false;     // true = rotazione invertita (m_invert_direction = 1)
 // Config motore selezionabile dal menu: 0 = BLDC (mcconf.bin), 1 = FOC (focconf.bin).
 // Valori "coded" nel pacchetto per non reagire a padding di firmware vecchi.
 volatile uint8_t motorCfgSel = 0;
 volatile bool motorMenuActive = false;
+volatile bool propMenuActive = false;
+uint8_t ppmTypeNow = 0;
+uint8_t ppmReqSent = 0;   // true mentre si regola l'elica: blocca la sync
 // true solo dopo aver letto lo stato reale dalla RX: prima di allora il
 // controller NON annuncia nessuna selezione, cosi' un controller nuovo o
 // appena acceso non puo' sovrascrivere la configurazione della ricevente.
@@ -108,7 +111,7 @@ volatile bool motorCfgSynced = false;
 // BLE fascia cardiaca (definite qui: usate da main, display e cardio.ino)
 volatile uint8_t heartRate = 0;
 volatile bool    hrValid   = false;
-struct TxPkt { int throttle; uint16_t trustWatts; uint16_t propRpm; uint8_t propCw; uint8_t heartRate; uint8_t hrValid; uint8_t motorCfg; };  // ESP-NOW TX->RX (12 B: i due campi HR stanno nel padding)  // ESP-NOW: throttle (4B) + trustWatts (2B)
+struct TxPkt { int throttle; uint16_t trustWatts; uint16_t propRpm; uint8_t propInvert; uint8_t heartRate; uint8_t hrValid; uint8_t motorCfg; uint8_t ppmReq; };  // ESP-NOW TX->RX (12 B: i due campi HR stanno nel padding)  // ESP-NOW: throttle (4B) + trustWatts (2B)
 uint8_t surfingSeconds;  // timer for seconds in surfing mode (throttle off)
 uint16_t surfingMinutes;
 
@@ -190,6 +193,9 @@ typedef struct struct_message {
         int score;             // dalla RX: rider score (fix 20/08/2026) — VIEW 1 dati
         bool lowBattFlag;      // dalla RX: allarme batteria (fix 13/10/2026)
         uint8_t motorCfg;      // dalla RX: config motore attiva (MOTORCFG_BLDC / MOTORCFG_FOC)
+        uint16_t propRpm;      // dalla RX: rpm elica reali nel VESC
+        uint8_t propInv;       // dalla RX: 1 = rotazione invertita
+        uint8_t ppmType;       // dalla RX: PPM control type (2=current, 5=duty)
         //float watthour;
 } struct_message;
 
@@ -261,6 +267,13 @@ void OnDataRecv(const esp_now_recv_info_t *info, const uint8_t *incomingData, in
         if (!motorMenuActive && (incomingReadings.motorCfg == MOTORCFG_BLDC || incomingReadings.motorCfg == MOTORCFG_FOC)) {
             motorCfgSel = (incomingReadings.motorCfg == MOTORCFG_FOC) ? 1 : 0;
             motorCfgSynced = true;   // da ora il controller conosce lo stato reale
+        }
+        // Sync elica dalla board: rpm e inversione reali del VESC. NIENTE EEPROM:
+        // la fonte di verita' e' il VESC, sul controller il valore vive solo in RAM.
+        if (incomingReadings.ppmType == 2 || incomingReadings.ppmType == 5) ppmTypeNow = incomingReadings.ppmType;
+        if (!propMenuActive && incomingReadings.propRpm >= 2500 && incomingReadings.propRpm <= 4500) {
+            propRpm = incomingReadings.propRpm;
+            propInvert = (incomingReadings.propInv != 0);
         }
     //      waveBuffer[incomingReadings.rideNumber] = incomingReadings.wave;
     //      takeOffBuffer[incomingReadings.rideNumber] = incomingReadings.takeOff;
@@ -386,7 +399,7 @@ void espnowTask(void *pvParameters) {
             // Dopo il sync invia il valore adottato (identico a quello della board -> nessuna riscrittura).
             // Niente EEPROM: il trust vive solo in RAM (fonte di verità = VESC/RX).
 
-            TxPkt pkt = { throttleToSend, trustSynced ? trustWatts : 0, propRpm, propCw ? 1 : 0, heartRate, hrValid ? 1 : 0, motorCfgSynced ? (motorCfgSel ? MOTORCFG_FOC : MOTORCFG_BLDC) : 0 };   // config motore solo dopo il sync
+            TxPkt pkt = { throttleToSend, trustSynced ? trustWatts : 0, propRpm, propInvert ? 1 : 0, heartRate, hrValid ? 1 : 0, motorCfgSynced ? (motorCfgSel ? MOTORCFG_FOC : MOTORCFG_BLDC) : 0 , ppmReqSent};   // config motore solo dopo il sync
             esp_now_send(broadcastAddress, (uint8_t *)&pkt, sizeof(pkt));
             vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(transmissionInterval));
         }

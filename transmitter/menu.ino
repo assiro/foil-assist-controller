@@ -213,11 +213,75 @@ void DisplayView(){
 
 // --------------------- POWER SUBMENU ---------------------
 // Sotto "Power": i watt massimi (storico menu Trust) e la configurazione motore.
+// --------------------- NO BOARD (messaggio comune) ---------------------
+void noBoardScreen() {
+        display.setPartialWindow(0, 0, 200, 200);
+        display.firstPage();
+        do {
+                display.setTextColor(GxEPD_BLACK);
+                display.setTextSize(2);
+                display.setCursor(45, 70);
+                display.print("NO BOARD");
+                display.setCursor(40, 100);
+                display.print("CONNECTED");
+        } while (display.nextPage());
+        vibration_confirm(400);
+        delay(1800);
+}
+
+// --------------------- PPM TYPE (Duty / Current) ---------------------
+// Scrive nel VESC via RX: 5 = Duty No Reverse, 2 = Current No Reverse.
+void sendPpmReqToBoard() {
+        for (int i = 0; i < 4; i++) {
+                TxPkt p = { 0, trustSynced ? trustWatts : 0, propRpm, propInvert ? 1 : 0,
+                            heartRate, hrValid ? 1 : 0,
+                            motorCfgSel ? MOTORCFG_FOC : MOTORCFG_BLDC, ppmReqSent };
+                esp_now_send(broadcastAddress, (uint8_t *)&p, sizeof(p));
+                delay(150);
+        }
+        ppmReqSent = 0;
+}
+
+void ppmMenu() {
+        if (millis() - lastRxTime > 3000) { noBoardScreen(); return; }
+        int sel = (ppmTypeNow == 5) ? 1 : 0;
+        bool exit = false;
+        const char* names[2] = { "Current", "Duty Cycle" };
+        while (!exit) {
+                display.setPartialWindow(0, 0, 200, 200);
+                display.firstPage();
+                do {
+                        display.setTextColor(GxEPD_BLACK);
+                        display.setTextSize(3);
+                        display.setCursor(40, 0);
+                        display.print("PPM Type");
+                        for (int i = 0; i < 2; i++) {
+                                int y = 60 + i * 60;
+                                if (i == sel) { display.fillRect(0, y - 6, 200, 52, GxEPD_BLACK); display.setTextColor(GxEPD_WHITE); }
+                                else { display.setTextColor(GxEPD_BLACK); }
+                                display.setTextSize(3);
+                                display.setCursor(12, y);
+                                display.print(names[i]);
+                        }
+                        display.setTextColor(GxEPD_BLACK);
+                } while (display.nextPage());
+                int t = check_trigger();
+                if (t == 1) { sel = (sel + 1) % 2; vibration_confirm(30); }
+                else if (t == 2) {
+                        vibration_confirm(200);
+                        ppmReqSent = sel ? 5 : 2;
+                        sendPpmReqToBoard();
+                        exit = true;
+                }
+                delay(100);
+        }
+        delay(1200);
+}
+
 void powerMenu(){
         int selected = 0;
         bool exit = false;
-        const char* items[3] = { "Power", "Motor type", "Back" };
-        const char* notes[3] = { "max watts (trust)", "BLDC / FOC", "Exit" };
+        const char* items[4] = { "Power", "Motor type", "PPM type", "Back" };
         while (!exit) {
                 display.setPartialWindow(0, 0, 200, 200);
                 display.firstPage();
@@ -226,27 +290,23 @@ void powerMenu(){
                         display.setTextSize(3);
                         display.setCursor(50, 0);
                         display.print("TRUST");
-                        for (int i = 0; i < 3; i++) {
-                                int y = 55 + i * 45;
+                        for (int i = 0; i < 4; i++) {
+                                int y = 45 + i * 40;
                                 if (i == selected) { display.fillRect(0, y - 4, 200, 40, GxEPD_BLACK); display.setTextColor(GxEPD_WHITE); }
                                 else { display.setTextColor(GxEPD_BLACK); }
                                 display.setTextSize(3);
                                 display.setCursor(12, y);
                                 display.print(items[i]);
-                                if (notes[i][0]) {
-                                        display.setTextSize(1);
-                                        display.setCursor(12, y + 24);
-                                        display.print(notes[i]);
-                                }
                         }
                         display.setTextColor(GxEPD_BLACK);
                 } while (display.nextPage());
                 int t = check_trigger();
-                if (t == 1) { selected = (selected + 1) % 3; vibration_confirm(30); }
+                if (t == 1) { selected = (selected + 1) % 4; vibration_confirm(30); }
                 else if (t == 2) {
                         vibration_confirm(200);
                         if (selected == 0) { setTrustPower(); }
                         else if (selected == 1) { setMotorConfig(); }
+                        else if (selected == 2) { ppmMenu(); }
                         else { exit = true; }
                 }
                 delay(100);
@@ -260,7 +320,7 @@ void powerMenu(){
 void sendMotorCfgToBoard() {
         motorCfgSynced = true;   // scelta esplicita: da ora il controller la sostiene
         for (int i = 0; i < 10; i++) {
-                TxPkt p = { 0, trustSynced ? trustWatts : 0, propRpm, propCw ? 1 : 0,
+                TxPkt p = { 0, trustSynced ? trustWatts : 0, propRpm, propInvert ? 1 : 0,
                             heartRate, hrValid ? 1 : 0,
                             motorCfgSel ? MOTORCFG_FOC : MOTORCFG_BLDC };
                 esp_now_send(broadcastAddress, (uint8_t *)&p, sizeof(p));
@@ -295,8 +355,8 @@ void setMotorConfig() {
                 display.firstPage();
                 do {
                         display.setTextColor(GxEPD_BLACK);
-                        display.setTextSize(2);
-                        display.setCursor(60, 0);
+                        display.setTextSize(3);
+                        display.setCursor(45, 0);
                         display.print("MOTOR");
                         for (int i = 0; i < 2; i++) {
                                 int y = 50 + i * 60;
@@ -305,14 +365,14 @@ void setMotorConfig() {
                                 display.setTextSize(4);
                                 display.setCursor(12, y);
                                 display.print(names[i]);
-                                display.setTextSize(1);
-                                display.setCursor(12, y + 32);
-                                display.print(i == 0 ? "mcconf.bin" : "focconf.bin");
+                  //              display.setTextSize(1);
+                  //              display.setCursor(12, y + 32);
+                  //              display.print(i == 0 ? "mcconf.bin" : "focconf.bin");
                         }
-                        display.setTextColor(GxEPD_BLACK);
-                        display.setTextSize(1);
-                        display.setCursor(0, 186);
-                        display.print("tap=change hold=apply");
+         //               display.setTextColor(GxEPD_BLACK);
+         //               display.setTextSize(1);
+         //               display.setCursor(0, 186);
+         //               display.print("tap=change hold=apply");
                 } while (display.nextPage());
                 int t = check_trigger();
                 if (t == 1) { sel = (sel + 1) % 2; vibration_confirm(30); }
@@ -390,7 +450,7 @@ void setTrustPower(){
         // NON sta inviando. Trasmette qui il nuovo trust direttamente (piu' tentativi),
         // cosi' la RX lo applica prima dell'ESP.restart() a fine menu.
         for (int _i = 0; _i < 10; _i++) {
-            TxPkt _pkt = { 0, (uint16_t)trustWatts, propRpm, propCw ? 1 : 0, heartRate, hrValid ? 1 : 0, motorCfgSel ? MOTORCFG_FOC : MOTORCFG_BLDC };
+            TxPkt _pkt = { 0, (uint16_t)trustWatts, propRpm, propInvert ? 1 : 0, heartRate, hrValid ? 1 : 0, motorCfgSel ? MOTORCFG_FOC : MOTORCFG_BLDC };
             esp_now_send(broadcastAddress, (uint8_t *)&_pkt, sizeof(_pkt));
             delay(150);
         }
@@ -401,32 +461,37 @@ void setTrustPower(){
 
 // --------------------- PROPELLER (gestione elica) ---------------------
 // Valori in RPM MECCANICI: la RX li converte in ERPM (x coppie polari) e li scrive nel VESC.
-// Preset: TecnoFly = 4000 rpm CW ; Foil Drive = 4200 rpm CCW ; Custom = 2500..4500 step 100 + senso.
+// Nessun preset: si entra direttamente in custom partendo dai valori attuali.
+// Il verso non e' CW/CCW: come nel VESC e' un flag "invertita" si/no.
 #define PROP_RPM_MIN  2500
-#define PROP_RPM_MAX  4500
+#define PROP_RPM_MAX  4300
 #define PROP_RPM_STEP 100
-#define PROP_RPM_TECNOFLY  4000
-#define PROP_RPM_FOILDRIVE 4200
+#define PROP_RPM_DEFAULT 4000
 
 void sendPropellerToBoard() {
         // Il menu gira in setup() PRIMA dei task FreeRTOS: invio diretto (come per il trust).
         for (int i = 0; i < 10; i++) {
-                TxPkt p = { 0, trustSynced ? trustWatts : 0, propRpm, propCw ? 1 : 0, heartRate, hrValid ? 1 : 0, motorCfgSel ? MOTORCFG_FOC : MOTORCFG_BLDC };
+                TxPkt p = { 0, trustSynced ? trustWatts : 0, propRpm, propInvert ? 1 : 0, heartRate, hrValid ? 1 : 0, motorCfgSel ? MOTORCFG_FOC : MOTORCFG_BLDC };
                 esp_now_send(broadcastAddress, (uint8_t *)&p, sizeof(p));
                 delay(150);
         }
 }
 
-void applyPropeller(uint16_t rpm, bool cw) {
+void applyPropeller(uint16_t rpm, bool invert) {
         propRpm = rpm;
-        propCw  = cw;
+        propInvert = invert;
         sendPropellerToBoard();
         vibration_confirm(300);
 }
 
-void propellerCustom() {
-        uint16_t rpm = propRpm ? propRpm : PROP_RPM_TECNOFLY;
-        bool cw = propCw;
+void setPropeller() {
+        check_trigger_off();
+        // L'elica si regola SOLO con la board collegata: senza link ESP-NOW il VESC
+        // non riceve nulla e controller/board si desincronizzano.
+        if (millis() - lastRxTime > 3000) { noBoardScreen(); return; }
+        propMenuActive = true;   // blocca la sync elica mentre si regola
+        uint16_t rpm = propRpm ? propRpm : PROP_RPM_DEFAULT;
+        bool invert = propInvert;
         bool exit = false;
         // Passo 1: RPM (short = +100, long = conferma)
         while (!exit) {
@@ -434,11 +499,11 @@ void propellerCustom() {
                 display.firstPage();
                 do {
                         display.setTextSize(3);
-                        display.setCursor(30, 0);
-                        display.print("CUSTOM");
+                        display.setCursor(20, 0);
+                        display.print("PROPELLER");
                         display.setTextSize(2);
                         display.setCursor(20, 40);
-                        display.print("Set RPM");
+                        display.print("Max RPM");
                         display.setTextSize(6);
                         display.setCursor(35, 90);
                         display.print(rpm);
@@ -451,86 +516,31 @@ void propellerCustom() {
                 else if (t == 2) { vibration_confirm(200); exit = true; }
                 delay(100);
         }
-        // Passo 2: senso di rotazione (short = cambia, long = conferma)
+        // Passo 2: inversione (short = cambia, long = conferma)
         exit = false;
         while (!exit) {
                 display.setPartialWindow(0, 0, 200, 200);
                 display.firstPage();
                 do {
                         display.setTextSize(3);
-                        display.setCursor(30, 0);
-                        display.print("CUSTOM");
+                        display.setCursor(20, 0);
+                        display.print("PROPELLER");
                         display.setTextSize(2);
                         display.setCursor(20, 40);
-                        display.print("Rotation");
-                        display.setTextSize(8);
-                        display.setCursor(35, 90);
-                        display.print(cw ? "CW" : "CCW");
+                        display.print("Invert");
+                        display.setTextSize(3);
+                        display.setCursor(invert ? 30 : 55, 95);
+                        display.print(invert ? "INVERTED" : "NORMAL");
                         display.setTextSize(2);
                         display.setCursor(0, 170);
                         display.print("toggle / hold=ok");
                 } while (display.nextPage());
                 int t = check_trigger();
-                if (t == 1) { cw = !cw; vibration_confirm(30); }
+                if (t == 1) { invert = !invert; vibration_confirm(30); }
                 else if (t == 2) { vibration_confirm(200); exit = true; }
                 delay(100);
         }
-        applyPropeller(rpm, cw);
+        applyPropeller(rpm, invert);
         delay(1500);
-}
-
-void setPropeller() {
-        check_trigger_off();
-        // Fix 14/09/2026: come per il Trust, l'elica si regola SOLO con la board collegata.
-        // Senza link ESP-NOW i preset non arrivano al VESC e controller/board si desincronizzano.
-        if (millis() - lastRxTime > 3000) {   // nessun pacchetto RX da 3s
-                display.setPartialWindow(0, 0, 200, 200);
-                display.firstPage();
-                do {
-                        display.setTextSize(2);
-                        display.setCursor(45,40);
-                        display.print("NO BOARD");
-                        display.setCursor(30,70);
-                        display.print("CONNECTION");
-                        display.setCursor(0,120);
-                        display.print("PROPELLER LOCKED");
-                } while (display.nextPage());
-                vibration_confirm(400);
-                delay(2000);
-                return;
-        }
-        int sel = 0;   // 0 = TecnoFly, 1 = Foil Drive, 2 = Custom
-        bool exit = false;
-        const char* names[3] = { "TecnoFly", "Foil Drive", "Custom" };
-        while (!exit) {
-                display.setPartialWindow(0, 0, 200, 200);
-                display.firstPage();
-                do {
-                        display.setTextSize(3);
-                        display.setCursor(25, 0);
-                        display.print("PROPELLER");
-                        for (int i = 0; i < 3; i++) {
-                                int y = 45 + i * 40;
-                                if (i == sel) { display.fillRect(0, y - 4, 200, 34, GxEPD_BLACK); display.setTextColor(GxEPD_WHITE); }
-                                else { display.setTextColor(GxEPD_BLACK); }
-                                display.setCursor(10, y);
-                                display.print(names[i]);
-                        }
-                        display.setTextColor(GxEPD_BLACK);
-                        display.setTextSize(2);
-                        display.setCursor(0, 175);
-                        if (propRpm) { display.print(propRpm); display.print("rpm "); display.print(propCw ? "CW" : "CCW"); }
-                        else { display.print("not set"); }
-                } while (display.nextPage());
-                int t = check_trigger();
-                if (t == 1) { sel = (sel + 1) % 3; vibration_confirm(30); }
-                else if (t == 2) {
-                        vibration_confirm(200);
-                        if (sel == 2) { propellerCustom(); }
-                        else { applyPropeller(sel == 0 ? PROP_RPM_TECNOFLY : PROP_RPM_FOILDRIVE, sel == 0); }
-                        exit = true;
-                }
-                delay(100);
-        }
-        delay(1000);
+        propMenuActive = false;
 }

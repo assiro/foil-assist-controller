@@ -411,7 +411,7 @@ void systemOff(){
             esp_deep_sleep_start();
 }
 
-
+/**/
 void showQR(){  // show QR code for the on line manual of the controller
       check_trigger_off(); 
       bool exit = false;
@@ -428,6 +428,7 @@ void showQR(){  // show QR code for the on line manual of the controller
       displayBitmap(25, 0, QRcode, 150, 150);    
       check_trigger();
 }
+
 
 void showUnlock(){
       // fix 13/10/2026: NIENTE firstPage()/nextPage() qui: disegna nella pagina
