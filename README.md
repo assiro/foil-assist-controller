@@ -17,6 +17,8 @@ The repository contains two firmwares:
 
 Everything below is about the receiver, because that is where the VESC management actually lives.
 
+> **Receiver firmware 3.60b** — the FOC baseline. This number fixes the motor detection, the gain calculation and the LispBM sound support described in sections 3.7 and 5. Later versions continue from 3.61b.
+
 ---
 
 ## Architecture
@@ -65,6 +67,14 @@ The binary format is deliberate: 22 bytes per sample against ~48 for CSV, so a o
 ### Session statistics
 
 A session is one battery. Because swapping the battery means power-cycling the board, the peak values (`maxPower`, `maxCurrent`, `minVoltage`, `maxTemp`) are **kept for the whole session** and reset only at boot. A long pause on the water does not restart the statistics.
+
+---
+
+### Battery voltage offset
+
+The VESC's voltmeter is off by a constant on some boards, typically between a few hundred millivolts and about a volt. The receiver applies an offset to every value it uses — state of charge, alarms, cutoff and the power figure — and the offset lives in EEPROM, so it survives a power cycle. It is set from the *Battery read offset* card in `expert.html`, which shows the live voltage and offers a dropdown in 50 mV steps.
+
+One consequence is worth knowing: the offset corrects **the receiver's view**, not the VESC's limiters. The VESC computes its current limit as `l_watt_max / v_in` using its own, uncorrected voltage, so with a positive offset the real power at the limit is slightly above the configured value — around 2% for 850 mV at 46 V. The overshoot is visible in the ride log because the receiver, correctly, measures the true battery power.
 
 ---
 
@@ -162,10 +172,12 @@ Not everything is exposed — only what is meaningful to change from a phone. Th
 | `l_battery_cut_end` | 56 | voltage where power is cut (V × 10) |
 | `l_temp_fet_start` | 63 | MOSFET derating temperature (°C) |
 | `l_temp_fet_end` | 64 | MOSFET cutoff temperature (°C) |
-| `l_temp_motor_start` | 84 | motor derating temperature (°C) |
-| `l_max_duty` | 100 | maximum duty cycle |
+| `l_temp_motor_start` | 65 | motor derating temperature (°C, single byte) |
+| `l_max_duty` | 71 | maximum duty cycle (float16, value × 10 000) |
 | `l_watt_max` | 73 | electrical power ceiling (W) |
 | `m_invert_direction` | 416 | propeller rotation direction |
+
+**Note on two offsets.** `l_temp_motor_start` and `l_max_duty` are not exposed in the web form, and the firmware still carries the legacy constants 84 and 100 for them. The values in the table are the correct ones from the 6.06 serialisation: a single byte at 65 and a float16 at 71. Writing with the old constants would overwrite four bytes across neighbouring fields, so those two paths must be realigned before they are ever wired to the UI.
 
 Read path:
 
@@ -214,6 +226,40 @@ GET /vescPower?w=1800     → set a new one
 
 The same value can be adjusted from the transmitter menu. Requests from the remote and from the web interface converge on the same writer, so the two never fight: the last explicit change wins, and repeated values are ignored.
 
+### 3.7 Motor detection and gain calculation (FOC)
+
+FOC needs three motor constants: phase resistance, inductance and flux linkage. The receiver measures the first two **on the VESC** and computes the current-loop gains itself, because the all-in-one detection command is not available on every board.
+
+**Step 1 — measure R and L**
+
+```
+GET /focProbe    → COMM_DETECT_MOTOR_R_L, motor not moving
+→ {"ok":true,"r":0.0448,"l":0.00004603,"ldlq":0.00001227}
+```
+
+The VESC answers with microhenry; the firmware converts to henry so that the page and the configuration speak the same unit. This is the mistake that used to produce absurd gains: the measurement is in µH, the configuration is in H.
+
+**Step 2 — flux linkage**
+
+The flux measurement requires the motor to spin, and on several boards (Makerbase, HarryDrive) the commands that perform it are missing or answered with silence — the blocking command thread simply never replies. The value is therefore entered by hand: from VESC Tool, from the motor data sheet, or from an earlier dump.
+
+**Step 3 — calculate and write**
+
+```
+GET /focCalc?r=44.8&l=46&ldlq=12.3&flux=7.085
+```
+
+with R in milliohm, L and ld-lq in microhenry, flux in milliweber. The firmware:
+
+- loads the **selected file** as the base image — this is the bridge, the file is the policy preset
+- patches `foc_motor_r`, `foc_motor_l`, `foc_motor_ld_lq`, `foc_motor_flux_linkage` and sets `motor_type = FOC`
+- computes `kp = L / (tc · 10⁻⁶)`, `ki = R / (tc · 10⁻⁶)`, `observer gain = (10⁻³ / flux²) · 10⁶` with **tc = 500 µs**
+- saves the file, then programs the VESC with the same 483 bytes
+
+**Why 500 µs.** The VESC's own detection uses 1000 µs; the *Calculate* button in VESC Tool uses 500. With 500 µs the current loop is twice as stiff and both kp and ki are twice as large. It is a tuning choice, not a measurement — and the observer gain does not depend on it, which is why gain matches while kp and ki differ by a factor of two.
+
+Reference values for a 6374-class outrunner: R 44.8 mΩ, L 46 µH, flux 7.075 mWb → kp 0.046, ki 44.8, gain 19.98 × 10⁶. These are exactly the numbers found in a real dump of the board, which is how the formula was validated.
+
 ---
 
 ## 4. Web interface
@@ -230,6 +276,8 @@ The receiver raises a Wi-Fi hotspot and serves a complete interface from LittleF
 | `test.html` | live sensor monitor |
 | `viewer.html` | offline `.bin` viewer, served separately |
 
+`expert.html` is organised in cards: the VESC firmware check, motor programming (presets, dump, program, verify), **Motor parameters and gains** (measure R and L, enter the flux, calculate and write), **Melody sound** (upload, play, erase), the battery read offset with live voltage and a 50 mV dropdown, and the filesystem manager with a scrollable file list. On opening, the page fills the motor fields with the values currently in the VESC, so no field is left empty.
+
 VESC-related endpoints:
 
 | Endpoint | Method | Purpose |
@@ -245,10 +293,58 @@ VESC-related endpoints:
 | `/vescVerify` | GET | compare the VESC with the active file |
 | `/mcconf.bin`, `/focconf.bin` | GET | download the snapshots |
 | `/heap` | GET | memory state: ok / WARN / LOW with free and minimum |
+| `/focProbe` | GET | measure R and L on the VESC (motor still) |
+| `/focValues` | GET | R, L, ld-lq, flux, kp, ki, gain currently in the VESC |
+| `/focCalc` | GET | compute gains, update the selected file, program the VESC |
+| `/melodyInfo` | GET | melody file present on LittleFS and its size |
+| `/melodyProgram` | GET | write the melody image into the VESC and start it |
+| `/melodyPlay` | GET | start (`?run=1`) or stop the stored script |
+| `/melodyErase` | GET | erase the script from the VESC flash |
+| `/focLog` | GET | black box: log of the last motor/sound operation |
+| `/focBootInfo` | GET | last reset reason, uptime, heap, filesystem usage |
 
 ---
 
-## 5. Diagnostics
+## 5. Sound — LispBM on the VESC
+
+The VESC can play tones through the motor windings: it injects an audio-frequency current with the FOC modulator, and the motor acts as a loudspeaker without turning. This is used for a power-on jingle and for an inactivity reminder.
+
+**The card** (`expert.html` → *Melody sound*) has two steps:
+
+1. **Send melody to VESC** — pick a `.lbm` file; it is stored as `/melody.lbm` on the receiver, written into the VESC flash and started. Any file name is accepted, the content is not parsed: if it is not valid LispBM the VESC will refuse it and say so
+2. **Controls** — *Play* and *Erase from VESC*
+
+**The image format.** The VESC does not store the file as it is. It stores an image with an 8-byte header, exactly as VESC Tool's CodeLoader does:
+
+```
+[0..3]  uint32 BE   length of the code, NUL included
+[4..5]  uint16 BE   CRC16 over (flags + code)
+[6..7]  uint16 BE   flags (0)
+[8..]               code, terminated by NUL
+```
+
+Writing the raw file at offset 0 makes the VESC read the first four characters as a length, fail the CRC check and treat the code as absent: it neither plays nor stays. The upload is chunked at 256 bytes, with each chunk acknowledged — a one-byte overflow in that buffer is enough to corrupt the header, which is why the buffers live in static memory.
+
+**The tone primitive.** `(foc-play-tone channel frequency voltage)` — three arguments, not four. The four-argument `play-tone` used by VESC Tool's example is a wrapper that may not exist on a given build. A wrapper of our own makes a note out of it:
+
+```lisp
+(defun tone (freq time vol)
+    {
+        (foc-play-tone 0 freq vol)
+        (sleep time)
+        (foc-play-tone 0 freq 0.0)
+    })
+```
+
+**FOC only.** The tone is synthesised by `mcpwm_foc_play_tone`: with the motor set to BLDC the command is accepted but the windings are not modulated, so nothing is audible.
+
+**Inactivity reminder.** If the receiver has not heard from the controller for **5 minutes**, it runs the stored melody every **2 minutes**, provided the battery is above **32 V** on a 10s pack or **37 V** on a 12s pack. The pack size is the one the receiver already determines at start-up from the battery voltage. The check uses the age of the last ESP-NOW packet — `EspDelays` is only refreshed on reception and does not grow when the controller disappears.
+
+The reminder plays whatever is stored, so a dedicated file is worth it: three low, slow notes are recognisable at the beach and do not sound like the power-on jingle. Two ready files ship in the `lispbm` folder: `jingle-foc.lbm` (three rising notes, power-on) and `avviso-inattivita.lbm` (two low notes and a lower one, reminder).
+
+---
+
+## 6. Diagnostics
 
 A control system that fails silently is worse than one that fails loudly. Three mechanisms exist for that.
 
@@ -295,7 +391,7 @@ Without those, a log call from a fast loop can starve the control task — the m
 
 ---
 
-## 6. Safety rails
+## 7. Safety rails
 
 The firmware is built around the idea that a wrong write on a motor controller is worse than a missing feature.
 
@@ -311,7 +407,7 @@ The firmware is built around the idea that a wrong write on a motor controller i
 
 ---
 
-## 7. Repository layout
+## 8. Repository layout
 
 ```
 foil-assist-controller/
@@ -326,6 +422,8 @@ foil-assist-controller/
 │   ├── vesc_data.ino       # telemetry polling and session statistics
 │   ├── vescPowerLimit.ino  # presets, parameter patching, write and verify
 │   ├── vescConfigDump.ino  # snapshot from the VESC
+│   ├── zFocDetect.ino      # R/L measurement, gain calculation, black box
+│   ├── zMelody.ino         # LispBM sound: upload, play, erase, idle reminder
 │   ├── data_binary.ino     # binary ride logging
 │   ├── ride_analysis_binary.ino  # take-offs, foil sessions, best time
 │   ├── json.ino            # ride summary and live JSON
@@ -336,7 +434,7 @@ foil-assist-controller/
 
 ---
 
-## 8. Getting started
+## 9. Getting started
 
 1. **Hardware** — build the transmitter and receiver following the schematics in `images/`.
 2. **Flash the receiver** with the ESP32 Arduino core (3.x), then upload the `receiver/data` folder to LittleFS.
@@ -346,11 +444,13 @@ foil-assist-controller/
 6. **Snapshot** — connect to the board hotspot, open `expert.html`, press *Dump from VESC into selected file*. Now you have a restorable copy of your configuration.
 7. **Second preset** — set the VESC up for FOC, select `focconf.bin`, dump again. You now hold both configurations.
 8. **Verify** — press *Verify VESC vs selected file* and read the result: matching, or the number of differing bytes.
-9. **Ride** — data is logged automatically and visible in `rides.html` after the session.
+9. **FOC tuning** — with the VESC in FOC, open *Motor parameters and gains*: press *Measure R and L*, enter the flux linkage, press *Calculate and write*. The selected file is updated first and then programmed, so the preset carries the motor constants.
+10. **Sound** — in *Melody sound*, press *Send melody to VESC and play* and pick a `.lbm` file. If the board has LispBM the jingle plays and stays in flash; the inactivity reminder uses the same file.
+11. **Ride** — data is logged automatically and visible in `rides.html` after the session.
 
 ---
 
-## 9. Hardware
+## 10. Hardware
 
 ![Receiver and VESC](images/foilAssistRX.png)
 *Receiver schematic — ESP32 WROOM 32U wired to a VESC 75100*
@@ -368,13 +468,13 @@ Full hardware detail, schematics and STL files are linked from the project websi
 
 ---
 
-## 10. VESC compatibility
+## 11. VESC compatibility
 
 | Controller | Status |
 |---|---|
 | Makerbase 75100 V2 | tested |
 | Flipsky 75100 V2 | tested |
-| DQ Drives M-Classic | supported, not yet tested in water |
+| DQ Drives M-Classic | tested |
 
 ![VESC controllers](images/vesc_controllers.JPG)
 
@@ -391,3 +491,4 @@ Receiver firmware: **3.57b**
 ## License
 
 This project is open source. See [LICENSE](LICENSE) for details.
+
